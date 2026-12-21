@@ -9,11 +9,11 @@ import java.time.LocalTime
 import java.time.ZoneId
 
 data class ScheduleTransition(val instant: Instant, val turnOn: Boolean, val label: String)
-data class ScheduleEvaluation(val active: Boolean, val activeLabels: List<String>, val next: ScheduleTransition?)
+data class ScheduleEvaluation(val active: Boolean, val activeLabels: List<String>, val next: ScheduleTransition?, val activeSlotIds: Set<String> = emptySet())
 
 /** Calendar based: weekdays belong to the start date, including overnight intervals. */
 object ScheduleCalculator {
-    private data class Window(val start: Instant, val end: Instant, val label: String)
+    private data class Window(val start: Instant, val end: Instant, val label: String, val id: String)
 
     fun validate(document: ScheduleDocument): String? {
         if (document.schemaVersion != 1) return "不支持的时间计划版本"
@@ -44,21 +44,35 @@ object ScheduleCalculator {
 
     fun evaluate(slots: List<ScheduleSlot>, now: Instant, zone: ZoneId): ScheduleEvaluation {
         val date = now.atZone(zone).toLocalDate()
-        val windows = (-1L..8L).flatMap { delta ->
+        // Include a full repeating week plus one boundary day for overnight slots.
+        // The artificial end of the generated range must never become a transition.
+        val horizon = date.plusDays(9).atStartOfDay(zone).toInstant()
+        val windows = (-1L..9L).flatMap { delta ->
             val startDate = date.plusDays(delta)
             slots.filter { it.enabled && startDate.dayOfWeek.value in it.days }.map { slot ->
                 val endDate = if (slot.crossesMidnight) startDate.plusDays(1) else startDate
-                Window(resolve(startDate, slot.startMinute, zone, false), resolve(endDate, slot.endMinute, zone, true), slot.label)
+                Window(resolve(startDate, slot.startMinute, zone, false), resolve(endDate, slot.endMinute, zone, true), slot.label, slot.id)
             }
         }.filter { it.end.isAfter(it.start) }
         val active = windows.filter { !now.isBefore(it.start) && now.isBefore(it.end) }
-        val boundaries = windows.flatMap { listOf(it.start, it.end) }.filter { it.isAfter(now) }.distinct().sorted()
-        val next = boundaries.firstNotNullOfOrNull { boundary ->
-            val before = windows.any { !boundary.minusNanos(1).isBefore(it.start) && boundary.minusNanos(1).isBefore(it.end) }
-            val after = windows.any { !boundary.isBefore(it.start) && boundary.isBefore(it.end) }
-            if (before == after) null else ScheduleTransition(boundary, after, windows.firstOrNull { if (after) it.start == boundary else it.end == boundary }?.label ?: "时间计划")
+        // Sweep equal instants together. Adjacent slots must not toggle the AP.
+        val changes = sortedMapOf<Instant, Int>()
+        for (window in windows) {
+            if (window.start > now && window.start < horizon) changes[window.start] = (changes[window.start] ?: 0) + 1
+            if (window.end > now && window.end < horizon) changes[window.end] = (changes[window.end] ?: 0) - 1
         }
-        return ScheduleEvaluation(active.isNotEmpty(), active.map { it.label }, next)
+        var count = active.size
+        var next: ScheduleTransition? = null
+        for ((instant, delta) in changes) {
+            val wasOn = count > 0
+            count += delta
+            if (wasOn == (count > 0)) continue
+            val on = count > 0
+            val label = windows.first { (if (on) it.start else it.end) == instant }.label
+            next = ScheduleTransition(instant, on, label)
+            break
+        }
+        return ScheduleEvaluation(active.isNotEmpty(), active.map { it.label }, next, active.mapTo(mutableSetOf()) { it.id })
     }
 
     private fun resolve(date: LocalDate, minute: Int, zone: ZoneId, end: Boolean): Instant {

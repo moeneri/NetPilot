@@ -94,15 +94,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
             restorePreview?.let { (text, backup) -> ProvideAppLanguage(state.language) { NetPilotTheme(state.config.theme) {
+                var allowOem by remember(text) { mutableStateOf(false) }
                 AlertDialog(onDismissRequest = { restorePreview = null }, title = { Text(strings(R.string.restore_question)) }, text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(strings(R.string.restore_summary, backup.schedule.slots.size, strings(if (backup.config.usb.enabled) R.string.turn_on else R.string.turn_off)))
                         if (backup.config.oem.enabled) {
                             Notice(strings(R.string.restore_oem_warning), true)
+                            dev.netpilot.ui.components.SwitchSetting(strings(R.string.import_oem), strings(R.string.import_oem_hint), allowOem, { allowOem = it })
                             Text(listOf(backup.config.oem.usbStartCommand, backup.config.oem.usbStopCommand, backup.config.oem.wifiStartCommand, backup.config.oem.wifiStopCommand).joinToString("\n"), style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                }, confirmButton = { TextButton({ restorePreview = null; model.restore(text) }) { Text(strings(R.string.restore_configuration)) } }, dismissButton = { TextButton({ restorePreview = null }) { Text(strings(R.string.cancel)) } })
+                }, confirmButton = { TextButton({ restorePreview = null; model.restore(text, allowOem) }) { Text(strings(R.string.restore_configuration)) } }, dismissButton = { TextButton({ restorePreview = null }) { Text(strings(R.string.cancel)) } })
             } } }
         }
     }

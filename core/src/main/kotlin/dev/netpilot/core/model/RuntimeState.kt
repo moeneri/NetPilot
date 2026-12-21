@@ -43,6 +43,7 @@ data class TetherStatus(
     val detail: String = "未开启",
     val errorCode: String? = null,
     val adapter: String = "待检测",
+    val startedWithOem: Boolean = false,
 )
 
 /** Retained as cellular-only diagnostic data for older v1 snapshots. */
@@ -134,7 +135,10 @@ data class RuntimeState(
     val wifiStartPending: Boolean = false,
     val wifiIdleShutdownRestorePending: Boolean = false,
     val lastUpdated: Long = 0,
-)
+) {
+    val managesUsb: Boolean get() = usb.ownedByNetPilot || usbStartPending
+    val managesWifi: Boolean get() = wifi.ownedByNetPilot || wifiStartPending
+}
 
 @Serializable
 data class LogEntry(val timestamp: Long, val level: LogLevel, val source: String, val message: String)

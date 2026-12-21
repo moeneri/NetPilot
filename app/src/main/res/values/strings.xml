@@ -57,8 +57,8 @@
     <string name="day_fri_short">F</string>
     <string name="day_sat_short">S</string>
     <string name="day_sun_short">S</string>
-    <string name="selected">selected</string>
-    <string name="not_selected">not selected</string>
+    <string name="day_selected">selected</string>
+    <string name="day_not_selected">not selected</string>
     <string name="waiting_start">Waiting to start</string>
     <string name="edit_slot">Edit time slot</string>
     <string name="add_slot">Add time slot</string>
@@ -396,4 +396,13 @@
     <string name="export_root_diagnostics_section">Root guardian diagnostics</string>
     <string name="export_empty_local">No local entries yet</string>
     <string name="export_header">NetPilot %1$s logs and diagnostics\nExported at=%2$s\nAndroid %3$s / API %4$d; Root provider=%5$s; Root granted=%6$s; Guardian installed=%7$s; Control channel connected=%8$s</string>
+    <string name="export_masked">Network addresses, OEM commands and schedules are filtered. Review before sharing.</string>
+    <string name="diagnostics_privacy">Full diagnostics include addresses, system service output, schedules and custom Root commands. Review the contents before sharing.</string>
+    <string name="clear_local">Clear local logs</string>
+    <string name="import_oem">Enable imported Root commands</string>
+    <string name="import_oem_hint">Off by default. Only enable after reviewing the commands below.</string>
+    <string name="app_alarm_status">App backup alarm</string>
+    <string name="no_alarm">No alarm scheduled</string>
+    <string name="app_alarm_unavailable">Backup alarm unavailable</string>
+    <string name="continuous_schedule">On continuously</string>
 </resources>

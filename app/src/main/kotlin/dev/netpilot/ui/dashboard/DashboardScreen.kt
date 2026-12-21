@@ -18,16 +18,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.netpilot.core.model.*
-import dev.netpilot.core.schedule.ScheduleCalculator
 import dev.netpilot.data.repository.AppUiState
 import dev.netpilot.ui.Screen
 import dev.netpilot.ui.UiActions
 import dev.netpilot.ui.components.*
 import dev.netpilot.ui.theme.Lime
-import java.time.Instant
-import java.time.ZoneId
 
-@Composable fun DashboardScreen(state: AppUiState, actions: UiActions, now: Long, navigate: (Screen) -> Unit) {
+@Composable fun DashboardScreen(state: AppUiState, actions: UiActions, fixedNow: Long?, navigate: (Screen) -> Unit) {
     val strings = rememberLocalizedStrings()
     PageHeading(strings(R.string.gateway_title), strings(R.string.gateway_subtitle))
     Surface(shape = RoundedCornerShape(24.dp), color = Color.Transparent) {
@@ -93,17 +90,20 @@ import java.time.ZoneId
         }
         if (state.config.wifiMode != WifiMode.AUTO) TextButton({ actions.config(state.config.copy(wifiMode = WifiMode.AUTO)) }, contentPadding = PaddingValues(0.dp)) { Text(strings(R.string.resume_schedule)); Spacer(Modifier.width(5.dp)); Icon(Icons.Outlined.Schedule, null, Modifier.size(15.dp)) }
     }
-    val next = ScheduleCalculator.evaluate(state.schedule.slots, Instant.ofEpochMilli(now), ZoneId.systemDefault()).next
+    val evaluation = rememberSchedule(state.schedule, fixedNow)
+    val next = evaluation.next
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             IconTile(Icons.Outlined.Schedule)
             Column(Modifier.weight(1f)) {
                 Text(if (state.config.wifiMode == WifiMode.AUTO) strings(R.string.next_hotspot_change) else strings(R.string.schedule_overridden), style = MaterialTheme.typography.titleSmall)
-                Text(if (next != null && state.config.wifiMode == WifiMode.AUTO) strings(R.string.next_change_description, strings.dateTimeText(next.instant.toEpochMilli()), strings(if (next.turnOn) R.string.turn_on else R.string.turn_off)) else if (state.config.wifiMode != WifiMode.AUTO) strings.modeText(state.config.wifiMode) else strings(R.string.no_enabled_slots), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (next != null && state.config.wifiMode == WifiMode.AUTO) strings(R.string.next_change_description, strings.dateTimeText(next.instant.toEpochMilli()), strings(if (next.turnOn) R.string.turn_on else R.string.turn_off)) else if (state.config.wifiMode != WifiMode.AUTO) strings.modeText(state.config.wifiMode) else strings(if (evaluation.active) R.string.continuous_schedule else R.string.no_enabled_slots), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (next != null && state.config.wifiMode == WifiMode.AUTO) Text("${clockText(next.instant.toEpochMilli())}", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
         }
-        if (next != null && state.config.wifiMode == WifiMode.AUTO) Text(strings(R.string.change_countdown, strings(if (state.connected) R.string.until_change else R.string.estimated_schedule), strings.countdownText(next.instant.toEpochMilli(), now)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (next != null && state.config.wifiMode == WifiMode.AUTO) Countdown(fixedNow) { now ->
+            Text(strings(R.string.change_countdown, strings(if (state.connected) R.string.until_change else R.string.estimated_schedule), strings.countdownText(next.instant.toEpochMilli(), now)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         TextButton({ navigate(Screen.SCHEDULE) }, contentPadding = PaddingValues(0.dp)) { Text(strings(R.string.manage_schedule)); Icon(Icons.Outlined.KeyboardArrowRight, null, Modifier.size(16.dp)) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

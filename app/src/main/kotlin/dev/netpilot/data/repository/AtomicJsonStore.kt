@@ -35,11 +35,23 @@ class AtomicJsonStore(val directory: File, private val rootPermissions: Boolean 
     fun save(config: AppConfig) = writeText("config.json", NetPilotJson.encodeToString(config))
     fun save(schedule: ScheduleDocument) = writeText("schedule.json", NetPilotJson.encodeToString(schedule))
     fun save(state: RuntimeState) = writeText("state.json", NetPilotJson.encodeToString(state))
-    fun recoverPendingRestore() {
-        val text = readText("restore.pending.json") ?: return
-        val backup = runCatching { NetPilotJson.decodeFromString<BackupDocument>(text) }.getOrNull() ?: return
-        if (backup.format != "netpilot-backup" || backup.version != 1 || backup.config.validate() != null || dev.netpilot.core.schedule.ScheduleCalculator.validate(backup.schedule) != null) return
-        save(backup.config); save(backup.schedule); child("restore.pending.json").delete()
+    fun saveConfigWithBootMarker(config: AppConfig) {
+        save(config)
+        if (!rootPermissions) return
+        val marker = child("boot.enabled")
+        if (config.guardian.bootEnabled) {
+            if (!marker.isFile) writeText("boot.enabled", "enabled")
+        } else if (marker.exists()) check(marker.delete()) { "无法清除开机启动标记" }
+        check(marker.isFile == config.guardian.bootEnabled) { "开机启动设置未确认" }
+    }
+    fun recoverPendingRestore(): Boolean {
+        val text = readText("restore.pending.json") ?: return false
+        val backup = runCatching { NetPilotJson.decodeFromString<BackupDocument>(text) }.getOrNull() ?: return false
+        if (backup.format != "netpilot-backup" || backup.version != 1 || backup.config.validate() != null || dev.netpilot.core.schedule.ScheduleCalculator.validate(backup.schedule) != null) return false
+        saveConfigWithBootMarker(backup.config)
+        save(backup.schedule)
+        check(child("restore.pending.json").delete()) { "无法完成恢复事务" }
+        return true
     }
     fun child(name: String): File { require(name.matches(Regex("[a-zA-Z0-9_.-]+"))); return File(directory, name) }
 }

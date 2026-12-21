@@ -15,14 +15,29 @@ import java.time.ZoneId
 class AppScheduleEngine(private val context: Context) {
     private val alarm = context.getSystemService(AlarmManager::class.java)
     private val pending = PendingIntent.getBroadcast(context, 91, Intent(context, ScheduleAlarmReceiver::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-    fun cancel() { alarm.cancel(pending) }
+    private val preferences = context.createDeviceProtectedStorageContext().getSharedPreferences("schedule-alarm", Context.MODE_PRIVATE)
+    fun mode(): AlarmMode {
+        val saved = preferences.getString("mode", null)
+        return AlarmMode.entries.firstOrNull { it.name == saved } ?: AlarmMode.UNKNOWN
+    }
+    private fun record(mode: AlarmMode): AlarmMode {
+        if (mode != this.mode()) preferences.edit().putString("mode", mode.name).apply()
+        return mode
+    }
+    fun cancel() { alarm.cancel(pending); record(AlarmMode.UNKNOWN) }
     fun reschedule(config: AppConfig, schedule: ScheduleDocument): AlarmMode {
-        cancel()
-        if (!config.guardian.installed || config.guardian.paused || config.wifiMode != WifiMode.AUTO) return AlarmMode.UNKNOWN
-        val next = ScheduleCalculator.evaluate(schedule.slots, Instant.now(), ZoneId.systemDefault()).next ?: return AlarmMode.UNKNOWN
-        return try {
-            if (Build.VERSION.SDK_INT < 31 || alarm.canScheduleExactAlarms()) { alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.instant.toEpochMilli(), pending); AlarmMode.APP_EXACT }
-            else { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.instant.toEpochMilli(), pending); AlarmMode.INEXACT }
-        } catch (_: Exception) { AlarmMode.TIMER_ONLY }
+        alarm.cancel(pending)
+        if (!config.guardian.installed || config.guardian.paused || config.wifiMode != WifiMode.AUTO) return record(AlarmMode.UNKNOWN)
+        val next = ScheduleCalculator.evaluate(schedule.slots, Instant.now(), ZoneId.systemDefault()).next ?: return record(AlarmMode.UNKNOWN)
+        if (Build.VERSION.SDK_INT < 31 || alarm.canScheduleExactAlarms()) {
+            try {
+                alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.instant.toEpochMilli(), pending)
+                return record(AlarmMode.APP_EXACT)
+            } catch (_: Exception) { /* Retry without exact-alarm permission. */ }
+        }
+        return record(try {
+            alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.instant.toEpochMilli(), pending)
+            AlarmMode.INEXACT
+        } catch (_: Exception) { AlarmMode.TIMER_ONLY })
     }
 }

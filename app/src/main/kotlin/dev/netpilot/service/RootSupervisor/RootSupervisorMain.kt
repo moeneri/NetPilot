@@ -30,8 +30,9 @@ object RootSupervisorMain {
             if (Looper.getMainLooper() == null) Looper.prepareMainLooper()
             val context = systemContext()
             val mode = arguments.firstOrNull() ?: "--daemon"
+            require(mode in setOf("--daemon", "--cleanup", "--request-cleanup")) { "Unknown supervisor mode" }
             if (mode == "--request-cleanup") {
-                val online = runCatching { LocalControlClient().request("UNINSTALL_PREP", timeoutMillis = 60_000) }.getOrNull()
+                val online = runCatching { LocalControlClient().request("UNINSTALL_PREP", timeoutMillis = 90_000) }.getOrNull()
                 if (online != null && !online.ok) { System.err.println(online.error); exitProcess(5) }
                 if (online != null) {
                     if (!waitForExit()) { System.err.println("Supervisor exit was not confirmed"); exitProcess(6) }
@@ -47,9 +48,21 @@ object RootSupervisorMain {
             var control: LocalControlServer? = null
             lateinit var engine: SupervisorEngine
             val expectedIdentity = runCatching { NetPilotJson.decodeFromString<RootInstallIdentity>(File(SupervisorEngine.ROOT, "runtime/identity.json").readText()) }.getOrNull()
-            val identityValid = expectedIdentity != null && PackageIdentity.matches(context, expectedIdentity)
+            var removed = false
+            val identityValid = try {
+                mode != "--daemon" || (expectedIdentity != null && PackageIdentity.verify(context, expectedIdentity))
+            } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                Thread.sleep(10_000)
+                try {
+                    context.packageManager.getApplicationInfo(SupervisorEngine.PACKAGE, 0)
+                    exitProcess(2)
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    removed = true
+                    false
+                }
+            }
             val cleanupOnly = mode == "--cleanup" || mode == "--request-cleanup" || !identityValid
-            if (!identityValid && mode == "--daemon") {
+            if (!identityValid && !removed && mode == "--daemon") {
                 File(SupervisorEngine.ROOT, "run/stopped").writeText("install-identity-changed")
                 System.err.println("INSTALL_IDENTITY_CHANGED: Reauthorize Root from the installed app")
             }
@@ -72,8 +85,11 @@ object RootSupervisorMain {
             if (cleanupOnly) {
                 // ART callbacks require the main Looper while the worker restores shared services.
                 Thread({
-                    val ok = engine.cleanup()
+                    val ok = runCatching { engine.cleanup() }.onFailure {
+                        System.err.println("RESTORE_FAILED: ${it.message}")
+                    }.getOrDefault(false)
                     exiting.set(true); release()
+                    if (ok && removed) removeInstallationFiles()
                     exitProcess(if (ok) 0 else 5)
                 }, "netpilot-cleanup").start()
             } else {
@@ -130,12 +146,14 @@ object RootSupervisorMain {
     }
     private fun removeInstallationFiles() {
         // Constant, app-owned paths only. No other modules or network rules are touched.
-        RootCommandExecutor(true).executeScript("""
+        val result = RootCommandExecutor(true).executeScript("""
+            set -e
             rm -f /data/adb/service.d/90-netpilot.sh
             if [ -f /data/adb/modules/netpilot-guardian/module.prop ] && grep -q '^id=netpilot-guardian$' /data/adb/modules/netpilot-guardian/module.prop; then
                 rm -rf /data/adb/modules/netpilot-guardian
             fi
             rm -rf /data/adb/netpilot
         """.trimIndent(), 15)
+        if (!result.success) System.err.println("NetPilot cleanup incomplete: ${result.output}")
     }
 }

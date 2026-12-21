@@ -28,7 +28,7 @@ interface TetheringCompat : AutoCloseable {
     fun refresh()
 }
 
-fun selectTetheringAdapter(context: Context, config: AppConfig, executor: RootCommandExecutor, onChange: () -> Unit): TetheringCompat {
+fun selectTetheringAdapter(context: Context, config: AppConfig, executor: RootCommandExecutor, onChange: () -> Unit): RootTetheringAdapter {
     val native = when (config.tetheringAdapter) {
         AdapterMode.API_30 -> TetheringApi30Adapter(context, onChange)
         AdapterMode.API_31 -> TetheringApi31Adapter(context, onChange)

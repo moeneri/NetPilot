@@ -29,8 +29,9 @@ open class ReflectiveTetheringAdapter(
     private val observation = AtomicReference(TetherObservation())
     private val activeRequests = java.util.concurrent.ConcurrentHashMap<Int, Any>()
     private var eventCallback: Any? = null
-    private var usbRegex = listOf<Regex>()
-    private var wifiRegex = listOf<Regex>()
+    @Volatile private var typedInterfaces = emptyMap<Int, List<String>>()
+    @Volatile private var usbRegex = listOf<Regex>()
+    @Volatile private var wifiRegex = listOf<Regex>()
     var initializationError: String? = null; private set
 
     init {
@@ -43,7 +44,15 @@ open class ReflectiveTetheringAdapter(
             eventCallback = proxy(callbackType) { method, args ->
                 when (method) {
                     "onUpstreamChanged" -> update { it.copy(upstream = args?.getOrNull(0) as? Network, upstreamObserved = true, eventsRegistered = true, observationError = null) }
-                    "onTetheredInterfacesChanged" -> update { it.copy(interfacesByType = classifyInterfaces(args?.getOrNull(0))) }
+                    "onTetheredInterfacesChanged" -> {
+                        val value = args?.getOrNull(0)
+                        val names = asCollection(value).map(::interfaceName).toSet()
+                        val classified = classifyInterfaces(value)
+                        val types = if (asCollection(value).any { it !is String }) classified
+                            else mergeInterfaces(typedInterfaces, names, emptyMap())
+                        typedInterfaces = types
+                        update { it.copy(interfacesByType = mergeInterfaces(types, names, classified)) }
+                    }
                     "onTetherableInterfaceRegexpsChanged" -> {
                         args?.getOrNull(0)?.let { regexObject ->
                             usbRegex = readRegexObject(regexObject, "getTetherableUsbRegexs")
@@ -138,10 +147,13 @@ open class ReflectiveTetheringAdapter(
     override fun refresh() {
         val service = manager ?: return
         runCatching { service.javaClass.getMethod("getTetheredIfaces").invoke(service) }.getOrNull()?.let { interfaces ->
+            val names = asCollection(interfaces).map(::interfaceName).toSet()
             val classified = classifyInterfaces(interfaces)
-            // Preserve the precise typed callback mapping if deprecated string queries omit types.
-            val previous = observation.get().interfacesByType
-            if (classified != previous && (classified.values.any { it.isNotEmpty() } || asCollection(interfaces).isEmpty())) update { it.copy(interfacesByType = classified) }
+            val previous = observation.get()
+            val types = mergeInterfaces(typedInterfaces, names, emptyMap())
+            val merged = mergeInterfaces(types, names, classified)
+            if (merged != previous.interfacesByType &&
+                observation.compareAndSet(previous, previous.copy(interfacesByType = merged))) onChange()
         }
     }
 
@@ -198,4 +210,13 @@ open class ReflectiveTetheringAdapter(
             else -> "系统共享错误 $code；查看 ROM 诊断日志"
         }
     }
+}
+
+// Keep callback types for interfaces still reported by the untyped legacy API.
+internal fun mergeInterfaces(previous: Map<Int, List<String>>, live: Set<String>, guessed: Map<Int, List<String>>): Map<Int, List<String>> {
+    val retained = previous.mapValues { (_, names) -> names.filter { it in live } }.filterValues { it.isNotEmpty() }
+    val typed = retained.values.flatten().toSet()
+    return (retained.keys + guessed.keys).associateWith { type ->
+        retained[type].orEmpty() + guessed[type].orEmpty().filterNot { it in typed }
+    }.filterValues { it.isNotEmpty() }
 }

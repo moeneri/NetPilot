@@ -13,6 +13,7 @@ import dev.netpilot.core.root.RootCommandExecutor
 import dev.netpilot.core.root.RootInstaller
 import dev.netpilot.core.schedule.ScheduleCalculator
 import dev.netpilot.data.logs.RuntimeLogger
+import dev.netpilot.data.logs.LogPrivacy
 import dev.netpilot.i18n.AppLanguage
 import dev.netpilot.i18n.AppLocale
 import dev.netpilot.i18n.LocalizedStrings
@@ -37,6 +38,7 @@ data class SystemPermissions(
     val batteryExempt: Boolean = false,
     val notificationsAllowed: Boolean = true,
     val foregroundRunning: Boolean = false,
+    val appAlarm: AlarmMode = AlarmMode.UNKNOWN,
 )
 data class AppUiState(
     val config: AppConfig = AppConfig(),
@@ -59,7 +61,17 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
     private val installer = RootInstaller(context, root)
     private val mutex = Mutex()
     private var lastConnectionFailure: String? = null
-    private val mutable = MutableStateFlow(AppUiState(config = store.config(), schedule = store.schedule(), runtime = store.state().copy(supervisor = store.state().supervisor.copy(running = false)), language = AppLocale.read(context)))
+    private val sync = OfflineSync(store)
+    private var lastSnapshotWrite = 0L
+    private var lastRefresh = -1_000L
+    private val mutable = MutableStateFlow(run {
+        val config = store.config()
+        val schedule = store.schedule()
+        val edit = sync.pending(config, schedule)
+        val runtime = store.state()
+        AppUiState(config = edit?.config ?: config, schedule = edit?.schedule ?: schedule,
+            runtime = runtime.copy(supervisor = runtime.supervisor.copy(running = false)), language = AppLocale.read(context))
+    })
     val state = mutable.asStateFlow()
     private val strings get() = AppLocale.strings(context, state.value.language)
     fun setLanguage(language: AppLanguage) {
@@ -68,10 +80,12 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         mutable.update { it.copy(language = language, message = strings(R.string.language_changed)) }
     }
     init {
-        if (!store.child("schedule.json").exists()) store.save(ScheduleDocument())
-        if (!store.child("config.json").exists()) store.save(AppConfig())
-        val capabilities = CapabilityDetector.detect(false, mutable.value.config.rootProvider)
-        mutable.update { currentState -> currentState.copy(runtime = currentState.runtime.copy(capabilities = if (currentState.runtime.capabilities.sdk > 0) currentState.runtime.capabilities else capabilities)) }
+        if (!store.child("schedule.json").exists()) store.save(mutable.value.schedule)
+        if (!store.child("config.json").exists()) store.save(mutable.value.config)
+        if (mutable.value.runtime.capabilities.sdk == 0) {
+            val capabilities = CapabilityDetector.detect(false, mutable.value.config.rootProvider)
+            mutable.update { it.copy(runtime = it.runtime.copy(capabilities = capabilities)) }
+        }
         recordLocal(LogLevel.INFO, "app-start", "NetPilot ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）启动；Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}；守护已安装=${mutable.value.config.guardian.installed}")
         updatePermissions()
     }
@@ -84,26 +98,60 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
             batteryExempt = power.isIgnoringBatteryOptimizations(context.packageName),
             notificationsAllowed = notifications,
             foregroundRunning = dev.netpilot.service.GuardianForegroundService.running,
+            appAlarm = AppScheduleEngine(protectedContext).mode(),
         )
         mutable.update { it.copy(permissions = permissions) }
     }
     suspend fun refresh(): Boolean = withContext(Dispatchers.IO) {
-        mutex.withLock { refreshLocked() }
+        mutex.withLock {
+            if (mutable.value.connected && android.os.SystemClock.elapsedRealtime() - lastRefresh < 1_000L) true
+            else refreshLocked()
+        }
+    }
+    private fun snapshot(): Snapshot {
+        val response = client.request("SNAPSHOT", timeoutMillis = 3_000)
+        check(response.ok) { response.error.orEmpty() }
+        return NetPilotJson.decodeFromString<Snapshot>(response.payload)
+    }
+    private fun synchronize(remote: Snapshot, edit: OfflineEdit): Snapshot {
+        val config = edit.mergeConfig(remote.config)
+        val schedule = edit.mergeSchedule(remote.schedule)
+        fun send(command: String, payload: String) {
+            val response = client.request(command, payload)
+            check(response.ok) { response.error.orEmpty() }
+        }
+        if (edit.restore) {
+            if (config != remote.config || schedule != remote.schedule) {
+                send("RESTORE", NetPilotJson.encodeToString(BackupDocument(createdAt = System.currentTimeMillis(), config = config, schedule = schedule)))
+            }
+        } else {
+            if (config != remote.config) send("SAVE_CONFIG", NetPilotJson.encodeToString(config))
+            if (schedule != remote.schedule) send("SAVE_SCHEDULE", NetPilotJson.encodeToString(schedule))
+        }
+        return snapshot()
     }
     private fun refreshLocked(): Boolean {
         return try {
-            if (store.child("sync.pending").exists()) {
-                val configResult = client.request("SAVE_CONFIG", NetPilotJson.encodeToString(mutable.value.config))
-                check(configResult.ok) { configResult.error.orEmpty() }
-                val scheduleResult = client.request("SAVE_SCHEDULE", NetPilotJson.encodeToString(mutable.value.schedule))
-                check(scheduleResult.ok) { scheduleResult.error.orEmpty() }
-                store.child("sync.pending").delete()
+            val old = mutable.value
+            val remote = snapshot()
+            val edit = sync.pending(old.config, old.schedule)
+            val snapshot = if (edit == null) remote else synchronize(remote, edit)
+            if (edit != null || old.config != snapshot.config) store.save(snapshot.config)
+            if (edit != null || old.schedule != snapshot.schedule) store.save(snapshot.schedule)
+            if (!old.connected || edit != null || old.config.guardian != snapshot.config.guardian ||
+                old.config.wifiMode != snapshot.config.wifiMode || old.schedule != snapshot.schedule) {
+                AppScheduleEngine(protectedContext).reschedule(snapshot.config, snapshot.schedule)
             }
-            val reply = client.request("SNAPSHOT", timeoutMillis = 3_000)
-            check(reply.ok) { reply.error.orEmpty() }
-            val snapshot = NetPilotJson.decodeFromString<Snapshot>(reply.payload)
-            store.save(snapshot.config); store.save(snapshot.schedule); store.save(snapshot.state)
+            if (edit != null) sync.clear()
+            val elapsed = android.os.SystemClock.elapsedRealtime()
+            if (!old.connected || elapsed - lastSnapshotWrite >= 300_000 ||
+                old.runtime.usb.phase != snapshot.state.usb.phase || old.runtime.wifi.phase != snapshot.state.wifi.phase ||
+                old.runtime.supervisor.lastError != snapshot.state.supervisor.lastError) {
+                store.save(snapshot.state)
+                lastSnapshotWrite = elapsed
+            }
             if (!mutable.value.connected) recordLocal(LogLevel.INFO, "app-control", "Root 控制通道已连接，Supervisor PID=${snapshot.state.supervisor.pid}")
+            lastRefresh = elapsed
             lastConnectionFailure = null
             mutable.update { currentState -> currentState.copy(config = snapshot.config, schedule = snapshot.schedule, runtime = snapshot.state, connected = true) }
             true
@@ -124,7 +172,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
             if (mutable.value.connected) {
                 val response = client.request("SAVE_CONFIG", NetPilotJson.encodeToString(next))
                 check(response.ok) { response.error.orEmpty() }
-            } else store.writeText("sync.pending", "true")
+            } else sync.enqueue(mutable.value, config = next)
             store.save(next); mutable.update { currentState -> currentState.copy(config = next) }
             refreshLocked(); reschedule()
         }
@@ -134,7 +182,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
             val next = transform(mutable.value.schedule)
             ScheduleCalculator.validate(next)?.let { error(it) }
             if (mutable.value.connected) { val response = client.request("SAVE_SCHEDULE", NetPilotJson.encodeToString(next)); check(response.ok) { response.error.orEmpty() } }
-            else store.writeText("sync.pending", "true")
+            else sync.enqueue(mutable.value, schedule = next)
             store.save(next); mutable.update { currentState -> currentState.copy(schedule = next) }
             refreshLocked(); reschedule()
         }
@@ -160,7 +208,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         val result = installer.install(next, mutable.value.schedule)
         recordRootResult("安装脚本", result)
         check(result.success && "NETPILOT_INSTALLED" in result.output) { "Root 守护安装失败：${result.output}" }
-        store.save(next); store.child("sync.pending").delete()
+        store.save(next); sync.clear()
         mutable.update { currentState -> currentState.copy(config = next, runtime = currentState.runtime.copy(capabilities = currentState.runtime.capabilities.copy(rootGranted = true, rootProvider = detection.provider))) }
         if (!waitForConnection()) error("守护已安装，控制通道尚未连接。启动日志：\n${installer.bootstrapLogs().takeLast(2_000)}")
         reschedule()
@@ -168,7 +216,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
     suspend fun startGuardian() = guardianOperation("启动 Root 守护") {
         check(mutable.value.config.guardian.installed) { "请先授予 Root 并安装守护" }
         val next = mutable.value.config.copy(guardian = mutable.value.config.guardian.copy(paused = false))
-        store.save(next); store.writeText("sync.pending", "true"); mutable.update { currentState -> currentState.copy(config = next) }
+        sync.enqueue(mutable.value, config = next, forcePause = true); store.save(next); mutable.update { currentState -> currentState.copy(config = next) }
         val started = installer.start(next, mutable.value.schedule)
         if ("NETPILOT_AUTO_REPAIR" in started.output) recordLocal(LogLevel.WARN, "app-root", "检测到 Root 启动文件缺失，已尝试从当前 APK 自动修复")
         recordRootResult("启动脚本", started); check(started.success) { started.output }
@@ -183,11 +231,11 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
             delay(1_200)
         } else {
             val apk = dev.netpilot.core.root.ShellEscaping.quote(context.applicationInfo.sourceDir)
-            val result = root.executeScript("mkdir -p /data/adb/netpilot/run && touch /data/adb/netpilot/run/stopped && CLASSPATH=$apk /system/bin/app_process /system/bin --nice-name=netpilot-control dev.netpilot.service.RootSupervisor.RootSupervisorMain --request-cleanup", 60)
+            val result = root.executeScript("mkdir -p /data/adb/netpilot/run && touch /data/adb/netpilot/run/stopped && CLASSPATH=$apk /system/bin/app_process /system/bin --nice-name=netpilot-control dev.netpilot.service.RootSupervisor.RootSupervisorMain --request-cleanup", 110)
             recordRootResult("停止与恢复入口", result)
             check(result.success) { "守护停止与恢复未确认：${result.output}" }
         }
-        store.save(next); store.writeText("sync.pending", "true")
+        sync.enqueue(mutable.value, config = next, forcePause = true); store.save(next)
         mutable.update { currentState -> currentState.copy(config = next, connected = false, runtime = currentState.runtime.copy(supervisor = currentState.runtime.supervisor.copy(running = false, paused = true))) }
         AppScheduleEngine(protectedContext).cancel()
     }
@@ -218,7 +266,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         recordRootResult("卸载与恢复脚本", result)
         check(result.success) { "卸载恢复未完成，已保留守护文件：${result.output}" }
         val next = mutable.value.config.copy(guardian = mutable.value.config.guardian.copy(installed = false, paused = true, dozeWhitelistAddedByUs = false))
-        store.save(next); store.child("sync.pending").delete()
+        store.save(next); sync.clear()
         mutable.update { currentState -> currentState.copy(config = next, connected = false, runtime = RuntimeState(capabilities = currentState.runtime.capabilities)) }
         AppScheduleEngine(protectedContext).cancel()
     }
@@ -228,7 +276,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
     suspend fun readLogs() = withContext(Dispatchers.IO) {
         mutex.withLock {
             val remote = if (mutable.value.connected) try {
-                NetPilotJson.decodeFromString<List<LogEntry>>(requestPayloadLocked("LOGS"))
+                NetPilotJson.decodeFromString<List<LogEntry>>(requestPayload("LOGS"))
             } catch (error: Exception) {
                 recordConnectionLoss("读取运行日志", error)
                 bootstrapEntries()
@@ -237,30 +285,31 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         }
     }
     suspend fun exportLogs(): String = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            recordLocal(LogLevel.INFO, "app-logs", "生成日志导出；控制通道已连接=${mutable.value.connected}")
-            val remote = remoteTextOrBootstrap("EXPORT_LOGS", "导出运行日志")
-            val strings = this@NetPilotRepository.strings
-            "${exportHeader(strings)}\n\n[${strings(R.string.export_snapshot_section)}]\n${NetPilotJson.encodeToString(Snapshot(mutable.value.runtime, mutable.value.config, mutable.value.schedule))}\n\n[${strings(R.string.export_local_section)}]\n${startupLogger.export().ifBlank { strings(R.string.export_empty_local) }}\n\n[${strings(R.string.export_root_section)}]\n$remote\n"
-        }
+        val current = mutable.value
+        recordLocal(LogLevel.INFO, "app-logs", "生成日志导出；控制通道已连接=${current.connected}")
+        val remote = remoteTextOrBootstrap("EXPORT_LOGS", "导出运行日志")
+        val strings = this@NetPilotRepository.strings
+        val safe = LogPrivacy.snapshot(Snapshot(current.runtime, current.config, current.schedule))
+        val local = LogPrivacy.logs(startupLogger.export(), current.config.oem).ifBlank { strings(R.string.export_empty_local) }
+        val filtered = LogPrivacy.logs(remote, current.config.oem)
+        "${exportHeader(strings)}\n${strings(R.string.export_masked)}\n\n[${strings(R.string.export_snapshot_section)}]\n${NetPilotJson.encodeToString(safe)}\n\n[${strings(R.string.export_local_section)}]\n$local\n\n[${strings(R.string.export_root_section)}]\n$filtered\n"
     }
     suspend fun diagnostics(): String = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            val remote = remoteTextOrBootstrap("DIAGNOSTICS", "生成诊断")
-            val strings = this@NetPilotRepository.strings
-            "${exportHeader(strings)}\n\n[${strings(R.string.export_snapshot_section)}]\n${NetPilotJson.encodeToString(Snapshot(mutable.value.runtime, mutable.value.config, mutable.value.schedule))}\n\n[${strings(R.string.export_local_section)}]\n${startupLogger.export()}\n\n[${strings(R.string.export_root_diagnostics_section)}]\n$remote"
-        }
+        val current = mutable.value
+        val remote = remoteTextOrBootstrap("DIAGNOSTICS", "生成诊断")
+        val strings = this@NetPilotRepository.strings
+        "${exportHeader(strings)}\n\n[${strings(R.string.export_snapshot_section)}]\n${NetPilotJson.encodeToString(Snapshot(current.runtime, current.config, current.schedule))}\n\n[${strings(R.string.export_local_section)}]\n${startupLogger.export()}\n\n[${strings(R.string.export_root_diagnostics_section)}]\n$remote"
     }
     suspend fun clearLogs() = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (mutable.value.connected) requestPayloadLocked("CLEAR_LOGS")
+            if (mutable.value.connected) requestPayload("CLEAR_LOGS")
             startupLogger.clear()
             mutable.update { currentState -> currentState.copy(logs = startupLogger.entries()) }
         }
-        readLogs()
+        if (mutable.value.connected) readLogs()
     }
     suspend fun backup(): String = if (mutable.value.connected) command("BACKUP") else NetPilotJson.encodeToString(BackupDocument(createdAt = System.currentTimeMillis(), config = mutable.value.config, schedule = mutable.value.schedule))
-    suspend fun restore(text: String) = withContext(Dispatchers.IO) {
+    suspend fun restore(text: String, allowOem: Boolean = false) = withContext(Dispatchers.IO) {
         require(text.toByteArray().size <= 128 * 1024) { "配置备份超过 128 KB" }
         val document = NetPilotJson.decodeFromString<BackupDocument>(text)
         require(document.format == "netpilot-backup" && document.version == 1) { "不是受支持的 NetPilot 配置备份" }
@@ -268,11 +317,16 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         ScheduleCalculator.validate(document.schedule)?.let { error(it) }
         mutex.withLock {
             val current = mutable.value.config
-            val config = document.config.copy(rootProvider = current.rootProvider, guardian = document.config.guardian.copy(installed = current.guardian.installed, dozeWhitelistAddedByUs = current.guardian.dozeWhitelistAddedByUs))
+            val incoming = if (allowOem || !document.config.oem.enabled) document.config else document.config.copy(
+                oem = document.config.oem.copy(enabled = false),
+                tetheringAdapter = document.config.tetheringAdapter.takeUnless { it == AdapterMode.OEM } ?: AdapterMode.AUTO,
+            )
+            val config = incoming.copy(rootProvider = current.rootProvider, guardian = document.config.guardian.copy(installed = current.guardian.installed, dozeWhitelistAddedByUs = current.guardian.dozeWhitelistAddedByUs))
             val restored = document.copy(config = config)
             if (mutable.value.connected) { val response = client.request("RESTORE", NetPilotJson.encodeToString(restored)); check(response.ok) { response.error.orEmpty() } }
-            else { store.writeText("restore.pending.json", NetPilotJson.encodeToString(restored)); store.recoverPendingRestore(); store.writeText("sync.pending", "true") }
-            store.save(config); store.save(restored.schedule)
+            else sync.enqueue(mutable.value, config, restored.schedule, restore = true)
+            store.writeText("restore.pending.json", NetPilotJson.encodeToString(restored))
+            check(store.recoverPendingRestore()) { "无法完成恢复事务" }
             mutable.update { currentState -> currentState.copy(config = config, schedule = restored.schedule) }
             refreshLocked(); reschedule()
         }
@@ -308,7 +362,7 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
         recordLocal(LogLevel.WARN, "app-control", "$action 时控制通道断开，改读本地记录及 Root 启动诊断：${errorDetail(error)}")
         mutable.update { currentState -> currentState.copy(connected = false, runtime = currentState.runtime.copy(supervisor = currentState.runtime.supervisor.copy(running = false))) }
     }
-    private fun requestPayloadLocked(command: String): String {
+    private fun requestPayload(command: String): String {
         val response = client.request(command)
         check(response.ok) { response.error.orEmpty() }
         return response.payload
@@ -318,11 +372,11 @@ class NetPilotRepository(private val context: Context, private val root: RootCom
     } else emptyList()
     private fun remoteTextOrBootstrap(command: String, action: String): String {
         if (mutable.value.connected) try {
-            val text = requestPayloadLocked(command)
+            val text = requestPayload(command)
             if (text.isNotBlank()) return text
             recordLocal(LogLevel.WARN, "app-control", "$action 返回空内容，读取 Root 启动诊断")
         } catch (error: Exception) {
-            recordConnectionLoss(action, error)
+            recordLocal(LogLevel.WARN, "app-control", "$action: ${errorDetail(error)}")
         }
         return if (mutable.value.config.guardian.installed || mutable.value.runtime.capabilities.rootGranted) installer.bootstrapLogs()
         else "尚未安装或未获得 Root 授权；失败详情已保存在 APP 本地启动与操作日志中。"

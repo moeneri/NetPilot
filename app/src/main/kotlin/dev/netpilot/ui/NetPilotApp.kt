@@ -33,7 +33,6 @@ import dev.netpilot.ui.schedule.ScheduleScreen
 import dev.netpilot.ui.settings.SettingsScreen
 import dev.netpilot.ui.theme.NetPilotTheme
 import dev.netpilot.ui.usb.UsbScreen
-import kotlinx.coroutines.delay
 
 enum class Screen(val labelRes: Int, val icon: ImageVector) {
     DASHBOARD(R.string.nav_dashboard, Icons.Outlined.Home), SCHEDULE(R.string.nav_schedule, Icons.Outlined.Schedule), USB(R.string.nav_usb, Icons.Outlined.Usb), GUARDIAN(R.string.nav_guardian, Icons.Outlined.Shield), SETTINGS(R.string.nav_settings, Icons.Outlined.Settings)
@@ -48,8 +47,6 @@ enum class Screen(val labelRes: Int, val icon: ImageVector) {
     val strings = rememberLocalizedStrings()
     var screen by rememberSaveable { mutableStateOf(initialScreen) }
     var logSheet by remember { mutableStateOf(false) }
-    var now by remember { mutableLongStateOf(fixedNow ?: System.currentTimeMillis()) }
-    LaunchedEffect(fixedNow) { if (fixedNow == null) while (true) { delay(1_000); now = System.currentTimeMillis() } }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(state.message, strings.locale) { state.message?.let { snackbar.showSnackbar(strings.runtime(it), duration = SnackbarDuration.Long); actions.dismissMessage() } }
     val withLogs = actions.copy(logs = { logSheet = true; actions.logs() })
@@ -79,8 +76,8 @@ enum class Screen(val labelRes: Int, val icon: ImageVector) {
                         AnimatedContent(screen, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "navigation") { selected ->
                             Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = if (wide) 32.dp else 22.dp).padding(top = 12.dp, bottom = 26.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                                 when (selected) {
-                                    Screen.DASHBOARD -> DashboardScreen(state, withLogs, now) { screen = it }
-                                    Screen.SCHEDULE -> ScheduleScreen(state, withLogs, now)
+                                    Screen.DASHBOARD -> DashboardScreen(state, withLogs, fixedNow) { screen = it }
+                                    Screen.SCHEDULE -> ScheduleScreen(state, withLogs, fixedNow)
                                     Screen.USB -> UsbScreen(state, withLogs)
                                     Screen.GUARDIAN -> GuardianScreen(state, withLogs)
                                     Screen.SETTINGS -> SettingsScreen(state, withLogs) { screen = it }
@@ -100,7 +97,7 @@ enum class Screen(val labelRes: Int, val icon: ImageVector) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(actions.logs) { Icon(Icons.Outlined.Refresh, null, Modifier.size(17.dp)); Spacer(Modifier.width(5.dp)); Text(strings(R.string.refresh)) }
                     TextButton({ actions.export(ExportKind.LOGS) }) { Text(strings(R.string.export)) }
-                    TextButton(actions.clearLogs, enabled = state.connected && state.busy == null) { Text(strings(R.string.clear)) }
+                    TextButton(actions.clearLogs, enabled = state.busy == null) { Text(strings(if (state.connected) R.string.clear else R.string.clear_local)) }
                 }
                 if (state.logs.isEmpty()) Notice(if (state.config.guardian.installed) strings(R.string.logs_empty_installed) else strings(R.string.logs_empty_uninstalled))
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {

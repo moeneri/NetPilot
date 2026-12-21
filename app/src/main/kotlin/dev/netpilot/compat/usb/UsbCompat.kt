@@ -55,22 +55,38 @@ class UsbBroadcastAdapter(private val context: Context, private val onChange: ()
 }
 
 class UsbSysfsAdapter(private val oem: OemSettings) {
-    val paths: List<String> get() = (CapabilityDetector.signalPaths() + oem.usbStatePath.takeIf { it.isNotBlank() }.orEmpty()).filter { it.isNotBlank() }.distinct()
-    val rolePaths: List<String> get() = (CapabilityDetector.rolePaths() + oem.dataRolePath.takeIf { it.isNotBlank() }.orEmpty()).filter { it.isNotBlank() }.distinct()
-    fun states(): Map<String, String> = paths.mapNotNull { path -> read(path)?.let { path to it } }.toMap()
-    fun roles(): Map<String, String> = rolePaths.mapNotNull { path -> read(path)?.let { path to it } }.toMap()
-    fun supplyTypes(): Map<String, String> = File("/sys/class/power_supply").listFiles().orEmpty().flatMap { directory -> listOf("usb_type", "real_type").map { File(directory, it) } }.mapNotNull { file -> read(file.path)?.let { file.path to it } }.toMap()
+    private var refreshAt = 0L
+    private var stateFiles = emptyList<String>()
+    private var roleFiles = emptyList<String>()
+    private var supplyFiles = emptyList<String>()
+    private fun refreshPaths() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < refreshAt) return
+        stateFiles = (CapabilityDetector.signalPaths() + oem.usbStatePath).filter(String::isNotBlank).distinct()
+        roleFiles = (CapabilityDetector.rolePaths() + oem.dataRolePath).filter(String::isNotBlank).distinct()
+        supplyFiles = File("/sys/class/power_supply").listFiles().orEmpty().flatMap { dir ->
+            listOf("usb_type", "real_type").map { File(dir, it).path }
+        }
+        refreshAt = now + if (stateFiles.isEmpty() || roleFiles.isEmpty()) 10_000L else 60_000L
+    }
+    val paths: List<String> get() { refreshPaths(); return stateFiles }
+    val rolePaths: List<String> get() { refreshPaths(); return roleFiles }
+    private fun sample(files: List<String>) = files.mapNotNull { path -> read(path)?.let { path to it } }.toMap()
+    fun states() = sample(paths)
+    fun roles() = sample(rolePaths)
+    fun supplyTypes(): Map<String, String> { refreshPaths(); return sample(supplyFiles) }
     private fun read(path: String): String? = runCatching { File(path).bufferedReader().use { it.readLine()?.take(256)?.trim() } }.getOrNull()
 }
 
 class RootUsbMonitor(private val context: Context, oem: OemSettings, private val onChange: () -> Unit) : UsbCompat {
     private val broadcast = UsbBroadcastAdapter(context, onChange)
     private val sysfs = UsbSysfsAdapter(oem)
+    private val serviceAdapter = UsbServiceAdapter(context)
     private val observers = (sysfs.paths + sysfs.rolePaths).mapNotNull { path ->
         runCatching { object : FileObserver(File(path), MODIFY or ATTRIB or CLOSE_WRITE) { override fun onEvent(event: Int, path: String?) { onChange() } }.apply { startWatching() } }.getOrNull()
     }
     override fun capture(): UsbSignals {
-        val service = UsbServiceAdapter(context).capture()
+        val service = serviceAdapter.capture()
         val supply = sysfs.supplyTypes()
         return UsbSignals(
             broadcastConnected = broadcast.connected, broadcastConfigured = broadcast.configured,

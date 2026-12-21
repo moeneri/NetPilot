@@ -13,19 +13,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.netpilot.core.model.*
-import dev.netpilot.core.schedule.ScheduleCalculator
 import dev.netpilot.data.repository.AppUiState
 import dev.netpilot.ui.UiActions
 import dev.netpilot.ui.components.*
-import java.time.Instant
-import java.time.ZoneId
 import java.util.UUID
 
-@Composable fun ScheduleScreen(state: AppUiState, actions: UiActions, now: Long) {
+@Composable fun ScheduleScreen(state: AppUiState, actions: UiActions, fixedNow: Long?) {
     val strings = rememberLocalizedStrings()
     var editor by remember { mutableStateOf<ScheduleSlot?>(null) }
     var deleting by remember { mutableStateOf<ScheduleSlot?>(null) }
-    val evaluation = ScheduleCalculator.evaluate(state.schedule.slots, Instant.ofEpochMilli(now), ZoneId.systemDefault())
+    val evaluation = rememberSchedule(state.schedule, fixedNow)
     PageHeading(strings(R.string.schedule_title), strings(R.string.schedule_subtitle)) {
         FilledIconButton({ editor = ScheduleSlot(UUID.randomUUID().toString(), strings(R.string.new_slot), 19 * 60, 20 * 60, enabled = true) }, enabled = state.schedule.slots.size < 20 && state.busy == null) { Icon(Icons.Outlined.Add, strings(R.string.add_slot)) }
     }
@@ -46,7 +43,11 @@ import java.util.UUID
         if (next != null) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             InfoLine(strings(R.string.next_schedule), "${strings.dateTimeText(next.instant.toEpochMilli())} ${if (next.turnOn) strings(R.string.turn_on) else strings(R.string.turn_off)}")
-            InfoLine(strings(R.string.until_change), if (state.config.wifiMode == WifiMode.AUTO) strings.countdownText(next.instant.toEpochMilli(), now) else strings(R.string.manual_override))
+            if (state.config.wifiMode == WifiMode.AUTO) Countdown(fixedNow) { now ->
+                InfoLine(strings(R.string.until_change), strings.countdownText(next.instant.toEpochMilli(), now))
+            } else InfoLine(strings(R.string.until_change), strings(R.string.manual_override))
+        } else if (evaluation.active && state.config.wifiMode == WifiMode.AUTO) {
+            InfoLine(strings(R.string.next_schedule), strings(R.string.continuous_schedule))
         }
         InfoLine(strings(R.string.system_hotspot), if (state.connected) strings.tetherTitle(state.runtime.wifi.phase) else strings(R.string.waiting_root_detection))
         if (state.connected && state.runtime.wifi.phase == TetherPhase.EXTERNAL) Text(strings(R.string.external_hotspot_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
@@ -54,8 +55,8 @@ import java.util.UUID
     }
     SectionLabel(strings(R.string.daily_timeline), strings(R.string.slot_count, state.schedule.slots.size))
     if (state.schedule.slots.isEmpty()) Notice(strings(R.string.schedule_empty))
-    state.schedule.slots.sortedBy { it.startMinute }.forEach { slot ->
-        TimelineSlot(slot, now, { enabled -> actions.saveSlot(slot.copy(enabled = enabled)) }, { editor = slot }, { actions.duplicateSlot(slot) }, { deleting = slot }, state.busy == null)
+    remember(state.schedule) { state.schedule.slots.sortedBy { it.startMinute } }.forEach { slot ->
+        TimelineSlot(slot, slot.id in evaluation.activeSlotIds, { enabled -> actions.saveSlot(slot.copy(enabled = enabled)) }, { editor = slot }, { actions.duplicateSlot(slot) }, { deleting = slot }, state.busy == null)
     }
     OutlinedButton({ editor = ScheduleSlot(UUID.randomUUID().toString(), strings(R.string.new_slot), 19 * 60, 20 * 60) }, Modifier.fillMaxWidth(), enabled = state.schedule.slots.size < 20 && state.busy == null) { Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text(strings(R.string.add_slot)) }
     Text(strings(R.string.schedule_overnight_description), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -63,10 +64,9 @@ import java.util.UUID
     deleting?.let { slot -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text(strings(R.string.delete_slot_question, strings.slotLabel(slot))) }, text = { Text(strings(R.string.delete_slot_hint)) }, confirmButton = { TextButton({ actions.deleteSlot(slot); deleting = null }) { Text(strings(R.string.delete), color = MaterialTheme.colorScheme.error) } }, dismissButton = { TextButton({ deleting = null }) { Text(strings(R.string.cancel)) } }) }
 }
 
-@Composable private fun TimelineSlot(slot: ScheduleSlot, now: Long, toggle: (Boolean) -> Unit, edit: () -> Unit, duplicate: () -> Unit, delete: () -> Unit, enabled: Boolean) {
+@Composable private fun TimelineSlot(slot: ScheduleSlot, active: Boolean, toggle: (Boolean) -> Unit, edit: () -> Unit, duplicate: () -> Unit, delete: () -> Unit, enabled: Boolean) {
     val strings = rememberLocalizedStrings()
     var menu by remember { mutableStateOf(false) }
-    val active = ScheduleCalculator.evaluate(listOf(slot), Instant.ofEpochMilli(now), ZoneId.systemDefault()).active
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.width(12.dp).height(166.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.height(25.dp)); Box(Modifier.size(9.dp).background(if (slot.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape)); Spacer(Modifier.height(8.dp)); Box(Modifier.width(1.dp).weight(1f).background(MaterialTheme.colorScheme.outlineVariant))

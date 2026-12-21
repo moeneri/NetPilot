@@ -30,10 +30,7 @@ done
 NP_ATTEMPTS=0
 NP_DELAY=5
 while [ "$NP_ATTEMPTS" -lt 6 ] && [ ! -f "$NP_DIR/run/stopped" ]; do
-    if ! pm path --user 0 dev.netpilot 2>/dev/null | grep -q '^package:'; then
-        CLASSPATH="$NP_DIR/runtime/netpilot.apk" /system/bin/app_process /system/bin --nice-name="$NP_NAME-cleanup" "$NP_MAIN" --cleanup
-        exit $?
-    fi
+    # The daemon distinguishes a missing package from a failed service query.
     if [ "$(wc -c <"$NP_DIR/logs/launcher.log" 2>/dev/null)" -gt 524288 ]; then
         mv "$NP_DIR/logs/launcher.log" "$NP_DIR/logs/launcher.previous.log"
         : >"$NP_DIR/logs/launcher.log"

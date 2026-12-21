@@ -19,6 +19,7 @@ import dev.netpilot.core.model.TetherPhase
 import dev.netpilot.data.repository.AppUiState
 import dev.netpilot.receiver.NotificationActionReceiver
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 
 class GuardianForegroundService : Service() {
     private val strings get() = AppLocale.strings(this)
@@ -39,7 +40,9 @@ class GuardianForegroundService : Service() {
         running = true
         val repository = (application as NetPilotApplication).repository
         scope.launch {
-            repository.state.collect { state ->
+            repository.state.distinctUntilChangedBy { state ->
+                listOf(state.config.guardian, state.language, state.connected, state.runtime.usb.phase, state.runtime.wifi.phase)
+            }.collect { state ->
                 if (!state.config.guardian.installed || !state.config.guardian.foregroundEnabled) stopSelf()
                 else updateNotification(state)
             }

@@ -38,11 +38,15 @@ class NetPilotViewModel(application: Application) : AndroidViewModel(application
             finally { repository.busy(null); repository.updatePermissions() }
         }
     }
+    private val languageWrites = Dispatchers.IO.limitedParallelism(1)
     fun language(language: AppLanguage) {
-        try { repository.setLanguage(language) }
-        catch (error: Exception) {
-            viewModelScope.launch { repository.recordActionFailure(strings(R.string.language_title), error) }
-            repository.message(error.message ?: strings(R.string.language_save_failed))
+        viewModelScope.launch {
+            try { withContext(languageWrites) { repository.setLanguage(language) } }
+            catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                repository.recordActionFailure(strings(R.string.language_title), error)
+                repository.message(error.message ?: strings(R.string.language_save_failed))
+            }
         }
     }
     fun config(config: AppConfig) = action(R.string.save_settings_action, R.string.settings_saved) {
@@ -61,9 +65,17 @@ class NetPilotViewModel(application: Application) : AndroidViewModel(application
     fun uninstall() = action(R.string.uninstall_guardian_action, R.string.guardian_removed) { repository.uninstallGuardian(); GuardianForegroundService.stop(getApplication()) }
     fun logs() = action(R.string.read_logs_action) { repository.readLogs() }
     fun clearLogs() = action(R.string.clear_logs_action, R.string.logs_cleared) { repository.clearLogs() }
-    fun diagnose() = action(R.string.generate_diagnostics) { repository.diagnostic(repository.diagnostics()) }
+    private var diagnosis: Job? = null
+    fun diagnose() {
+        if (diagnosis?.isActive == true) return
+        diagnosis = viewModelScope.launch {
+            try { repository.diagnostic(repository.diagnostics()) }
+            catch (error: CancellationException) { throw error }
+            catch (error: Exception) { repository.message(error.message ?: strings(R.string.action_failed)) }
+        }
+    }
     fun doze() = action(R.string.doze_action, R.string.doze_updated) { repository.command("DOZE_ADD"); repository.updatePermissions() }
-    fun restore(text: String) = action(R.string.restore_configuration, R.string.configuration_restored) { repository.restore(text) }
+    fun restore(text: String, allowOem: Boolean) = action(R.string.restore_configuration, R.string.configuration_restored) { repository.restore(text, allowOem) }
     fun reset() = action(R.string.reset_settings, R.string.settings_reset) { repository.resetDefaults() }
     fun dismissMessage() = repository.message(null)
     fun dismissDiagnostics() = repository.diagnostic(null)

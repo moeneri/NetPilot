@@ -49,7 +49,7 @@ import dev.netpilot.core.schedule.ScheduleCalculator
                         val day = index + 1; val selected = day in days
                         Box(Modifier.weight(1f).height(44.dp).background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant, CircleShape)
                             .clickable(role = Role.Checkbox) { days = if (selected) days - day else days + day }
-                            .semantics { contentDescription = strings(R.string.day_selection_description, strings.dayText(day), strings(if (selected) R.string.selected else R.string.not_selected)) }, contentAlignment = Alignment.Center) {
+                            .semantics { contentDescription = strings(R.string.day_selection_description, strings.dayText(day), strings(if (selected) R.string.day_selected else R.string.day_not_selected)) }, contentAlignment = Alignment.Center) {
                             Text(text, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }

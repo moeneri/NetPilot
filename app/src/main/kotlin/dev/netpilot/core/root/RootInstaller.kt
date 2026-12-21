@@ -17,7 +17,9 @@ class RootInstaller(private val context: Context, private val executor: RootComm
         require(dev.netpilot.core.schedule.ScheduleCalculator.validate(schedule) == null)
         val staging = File(context.noBackupFilesDir, "root-install").apply { mkdirs() }
         listOf("90-netpilot.sh", "start.sh", "supervise.sh", "uninstall.sh").forEach { name ->
-            context.assets.open("scripts/$name").use { input -> File(staging, name).outputStream().use { input.copyTo(it) } }
+            val bytes = context.assets.open("scripts/$name").use { it.readBytes() }
+            require(bytes.isNotEmpty() && 13.toByte() !in bytes) { "启动脚本格式错误：$name" }
+            File(staging, name).writeBytes(bytes)
         }
         File(staging, "config.json").writeText(NetPilotJson.encodeToString(config))
         File(staging, "schedule.json").writeText(NetPilotJson.encodeToString(schedule))
@@ -64,6 +66,9 @@ class RootInstaller(private val context: Context, private val executor: RootComm
             NP_REPORT "BEGIN version=${dev.netpilot.BuildConfig.VERSION_NAME}"
             [ -r $sourceApk ] || { NP_REPORT 'SOURCE_APK_UNREADABLE'; exit 20; }
             [ -r "${'$'}SRC/config.json" ] && [ -r "${'$'}SRC/schedule.json" ] && [ -r "${'$'}SRC/identity.json" ] || { NP_REPORT 'STAGING_UNREADABLE'; exit 20; }
+            for NP_FILE in 90-netpilot.sh start.sh supervise.sh uninstall.sh; do
+                /system/bin/sh -n "${'$'}SRC/${'$'}NP_FILE" || exit 23
+            done
             if [ -f "${'$'}NP_DIR/runtime/netpilot.apk" ] || [ -f "${'$'}NP_DIR/state.json" ]; then
                 NP_PHASE=restore-previous-install
                 NP_REPORT 'RESTORE_PREVIOUS'
@@ -112,7 +117,7 @@ class RootInstaller(private val context: Context, private val executor: RootComm
             /system/bin/sh "${'$'}NP_DIR/start.sh"
             NP_REPORT 'FILES_INSTALLED'
             echo NETPILOT_INSTALLED
-        """.trimIndent(), 60)
+        """.trimIndent(), 110)
     }
 
     /** Starts the guardian and repairs a partial Root installation from this APK when needed. */
@@ -126,8 +131,8 @@ class RootInstaller(private val context: Context, private val executor: RootComm
                 fi
             done
             for NP_FILE in start.sh supervise.sh uninstall.sh; do
-                if [ ! -x "${'$'}NP_DIR/${'$'}NP_FILE" ]; then
-                    echo "NETPILOT_REPAIR_REQUIRED=${'$'}NP_FILE (not executable)"
+                if [ ! -x "${'$'}NP_DIR/${'$'}NP_FILE" ] || ! /system/bin/sh -n "${'$'}NP_DIR/${'$'}NP_FILE" || grep -q "${'$'}(printf '\r')" "${'$'}NP_DIR/${'$'}NP_FILE"; then
+                    echo "NETPILOT_REPAIR_REQUIRED=${'$'}NP_FILE (invalid script)"
                     exit 44
                 fi
             done
@@ -138,7 +143,13 @@ class RootInstaller(private val context: Context, private val executor: RootComm
         val repaired = install(config, schedule)
         return repaired.copy(output = "NETPILOT_AUTO_REPAIR missing=${missing.trim()}\n${repaired.output}")
     }
-    fun uninstall(): CommandResult = executor.execute(listOf("/system/bin/sh", "$DIRECTORY/uninstall.sh"), 60)
+    // The installed APK and its script remain available even when the cached
+    // runtime is missing or a previous release installed CRLF scripts.
+    fun uninstall(): CommandResult {
+        val script = context.assets.open("scripts/uninstall.sh").bufferedReader().use { it.readText() }
+        val apk = ShellEscaping.quote(context.applicationInfo.sourceDir)
+        return executor.executeScript(script.replace("NP_APK=\"\$NP_DIR/runtime/netpilot.apk\"", "NP_APK=$apk"), 110)
+    }
     fun bootstrapLogs(): String {
         val result = executor.executeScript("""
             NP_DIR=/data/adb/netpilot

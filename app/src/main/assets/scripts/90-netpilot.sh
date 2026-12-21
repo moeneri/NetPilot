@@ -11,10 +11,20 @@ mkdir -p "$NP_DIR/logs" || exit 2
         NP_WAIT=$((NP_WAIT + 1))
     done
     [ "$(getprop sys.boot_completed)" = "1" ] || { echo 'BOOT_FRAMEWORK_WAIT_EXPIRED'; exit 3; }
-    # Also clean a stopped/disabled installation after the APK was removed outside the app.
-    if ! pm path --user 0 dev.netpilot 2>/dev/null | grep -q '^package:'; then
-        /system/bin/sh "$NP_DIR/uninstall.sh"
-        exit $?
+    # Only a successful inventory with a framework entry can indicate removal.
+    # Confirm twice to allow the package manager to finish an in-place update.
+    missing_package() {
+        NP_LIST=$(pm list packages --user 0 2>/dev/null) || return 1
+        printf '%s\n' "$NP_LIST" | grep -qx 'package:android' || return 1
+        if printf '%s\n' "$NP_LIST" | grep -qx 'package:dev.netpilot'; then return 1; fi
+        return 0
+    }
+    if missing_package; then
+        sleep 10
+        if missing_package; then
+            /system/bin/sh "$NP_DIR/uninstall.sh"
+            exit $?
+        fi
     fi
     [ -f "$NP_DIR/boot.enabled" ] || exit 0
     [ ! -f "$NP_DIR/run/stopped" ] || exit 0
